@@ -63,7 +63,6 @@ fn lookup(name: &str, table: fn(&str) -> Option<&'static str>) -> Option<&'stati
 
 re!(RE_NAMED, r"(?i)&([a-z]+);");
 re!(RE_ENTITY, r"(?i)&(?:#x([0-9a-f]+)|#([0-9]+)|([a-z]+));");
-re!(RE_TAG, r"<[^>]+>");
 
 /// Decode only the typographic named entities, leaving &lt; &gt; &amp; as written.
 pub fn decode_typography(input: &str) -> Cow<'_, str> {
@@ -92,39 +91,82 @@ pub fn decode_entities(input: &str) -> Cow<'_, str> {
     })
 }
 
+/// Drops every `<…>`; a bare `<`, or `<>`, is text.
 pub fn strip_tags(input: &str) -> Cow<'_, str> {
-    if !input.contains('<') {
+    let bytes = input.as_bytes();
+    let mut out = String::new();
+    let (mut kept, mut pos) = (0, 0);
+    while let Some(open) = memchr::memchr(b'<', &bytes[pos..]).map(|i| pos + i) {
+        // Without a `>` from here on, nothing later is a tag either.
+        let Some(close) = memchr::memchr(b'>', &bytes[open..]).map(|i| open + i) else { break };
+        if close > open + 1 {
+            out.push_str(&input[kept..open]);
+            kept = close + 1;
+        }
+        pos = close + 1;
+    }
+    if kept == 0 {
         return Cow::Borrowed(input);
     }
-    RE_TAG.replace_all(input, "")
+    out.push_str(&input[kept..]);
+    Cow::Owned(out)
 }
 
-/// Pair each open tag `open` finds (group 1 = tag name) with the first matching close tag,
-/// as a lazy regex with a backreference would, and replace the whole element.
-fn replace_paired<'a>(s: &'a str, open: &Regex, mut f: impl FnMut(&Captures, &str) -> String) -> Cow<'a, str> {
-    let mut out = String::new();
-    let mut last = 0;
-    let mut pos = 0;
-    let mut lower: Option<String> = None;
-    while let Some(caps) = open.captures_at(s, pos) {
-        let m = caps.get(0).unwrap();
-        let low = lower.get_or_insert_with(|| s.to_ascii_lowercase());
-        let close = format!("</{}>", caps[1].to_ascii_lowercase());
-        match low[m.end()..].find(&close) {
-            Some(rel) => {
-                let body_end = m.end() + rel;
-                out.push_str(&s[last..m.start()]);
-                out.push_str(&f(&caps, &s[m.end()..body_end]));
-                last = body_end + close.len();
-                pos = last;
-            }
-            None => pos = m.start() + 1,
-        }
-        if pos > s.len() {
-            break;
+/// An open tag: where it starts, where its contents start, and its lower-case name.
+type OpenTag = (usize, usize, &'static str);
+
+/// The next open tag with one of these names from `pos` on, attributes included.
+fn next_open(s: &str, mut pos: usize, names: &[&'static str]) -> Option<OpenTag> {
+    let bytes = s.as_bytes();
+    while let Some(start) = memchr::memchr(b'<', &bytes[pos..]).map(|i| pos + i) {
+        pos = start + 1;
+        let rest = &bytes[pos..];
+        let name = names.iter().find(|name| {
+            rest.get(..name.len()).is_some_and(|head| head.eq_ignore_ascii_case(name.as_bytes()))
+                && !s[pos + name.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_')
+        });
+        if let Some(name) = name {
+            let end = pos + memchr::memchr(b'>', rest)? + 1;
+            return Some((start, end, name));
         }
     }
-    if last == 0 && out.is_empty() {
+    None
+}
+
+/// The next element with one of these names that is closed: its open tag, and where its
+/// contents and the whole element end. The first close tag of the same name ends it.
+fn next_paired(s: &str, mut pos: usize, names: &[&'static str]) -> Option<(OpenTag, usize, usize)> {
+    while let Some(tag) = next_open(s, pos, names) {
+        if let Some((end, after)) = closing(s, tag.1, tag.2) {
+            return Some((tag, end, after));
+        }
+        pos = tag.0 + 1;
+    }
+    None
+}
+
+fn closing(s: &str, mut pos: usize, name: &str) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    while let Some(at) = memchr::memmem::find(&bytes[pos..], b"</").map(|i| pos + i) {
+        let after = at + 2 + name.len();
+        if bytes.get(at + 2..after).is_some_and(|n| n.eq_ignore_ascii_case(name.as_bytes())) && bytes.get(after) == Some(&b'>') {
+            return Some((at, after + 1));
+        }
+        pos = at + 2;
+    }
+    None
+}
+
+/// Replaces every closed element with one of these names by what `f` makes of its contents.
+fn replace_paired<'a>(s: &'a str, names: &[&'static str], mut f: impl FnMut(&str) -> String) -> Cow<'a, str> {
+    let mut out = String::new();
+    let mut last = 0;
+    while let Some(((start, body, _), end, after)) = next_paired(s, last, names) {
+        out.push_str(&s[last..start]);
+        out.push_str(&f(&s[body..end]));
+        last = after;
+    }
+    if last == 0 {
         return Cow::Borrowed(s);
     }
     out.push_str(&s[last..]);
@@ -132,40 +174,38 @@ fn replace_paired<'a>(s: &'a str, open: &Regex, mut f: impl FnMut(&Captures, &st
 }
 
 /// Bodies of every paired element, in order (table cells).
-fn paired_bodies<'a>(s: &'a str, open: &Regex) -> Vec<&'a str> {
-    let lower = s.to_ascii_lowercase();
+fn paired_bodies<'a>(s: &'a str, names: &[&'static str]) -> Vec<&'a str> {
     let mut out = Vec::new();
     let mut pos = 0;
-    while let Some(caps) = open.captures_at(s, pos) {
-        let m = caps.get(0).unwrap();
-        let close = format!("</{}>", caps[1].to_ascii_lowercase());
-        match lower[m.end()..].find(&close) {
-            Some(rel) => {
-                out.push(&s[m.end()..m.end() + rel]);
-                pos = m.end() + rel + close.len();
-            }
-            None => pos = m.start() + 1,
-        }
+    while let Some(((_, body, _), end, after)) = next_paired(s, pos, names) {
+        out.push(&s[body..end]);
+        pos = after;
     }
     out
 }
 
+const BOLD: &[&str] = &["strong", "b"];
+const ITALIC: &[&str] = &["em", "i"];
+const NOISE: &[&str] = &["script", "style", "svg", "noscript"];
+
+// `(?-u:\b)`: the Unicode word boundary drops the regex engine to a far slower path on any
+// text with a non-ASCII character, which is most posts.
 re!(RE_BR, r"(?i)<br\s*/?>");
-re!(RE_CODE, r"(?is)<code\b[^>]*>(.*?)</code>");
-re!(RE_STRONG_B, r"(?i)<(strong|b)\b[^>]*>");
-re!(RE_EM_I, r"(?i)<(em|i)\b[^>]*>");
-re!(RE_LINK, r#"(?is)<a\b[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#);
+re!(RE_CODE, r"(?is)<code(?-u:\b)[^>]*>(.*?)</code>");
+re!(RE_LINK, r#"(?is)<a(?-u:\b)[^>]*href="([^"]+)"[^>]*>(.*?)</a>"#);
 re!(RE_WS, r"\s+");
-re!(RE_TABLE, r"(?is)<table\b[^>]*>(.*?)</table>");
-re!(RE_TR, r"(?is)<tr\b[^>]*>(.*?)</tr>");
-re!(RE_CELL, r"(?i)<(t[hd])\b[^>]*>");
+re!(RE_TABLE, r"(?is)<table(?-u:\b)[^>]*>(.*?)</table>");
+re!(RE_TR, r"(?is)<tr(?-u:\b)[^>]*>(.*?)</tr>");
 
 /// One table cell as a single line of Markdown: links, emphasis and code survive, layout does not.
 fn cell_text(html: &str) -> String {
+    if !html.contains('<') {
+        return RE_WS.replace_all(html, " ").replace('|', "\\|").trim().to_string();
+    }
     let s = RE_BR.replace_all(html, " ");
     let s = RE_CODE.replace_all(&s, "`$1`");
-    let s = replace_paired(&s, &RE_STRONG_B, |_, body| format!("**{body}**"));
-    let s = replace_paired(&s, &RE_EM_I, |_, body| format!("*{body}*"));
+    let s = replace_paired(&s, BOLD, |body| format!("**{body}**"));
+    let s = replace_paired(&s, ITALIC, |body| format!("*{body}*"));
     let s = RE_LINK.replace_all(&s, |c: &Captures| {
         let href = &c[1];
         let text = strip_tags(&c[2]).trim().to_string();
@@ -183,7 +223,7 @@ pub fn html_tables_to_markdown(html: &str) -> Cow<'_, str> {
     RE_TABLE.replace_all(html, |c: &Captures| {
         let rows: Vec<Vec<String>> = RE_TR
             .captures_iter(&c[1])
-            .map(|row| paired_bodies(row.get(1).unwrap().as_str(), &RE_CELL).into_iter().map(cell_text).collect())
+            .map(|row| paired_bodies(row.get(1).unwrap().as_str(), &["th", "td"]).into_iter().map(cell_text).collect())
             .collect();
         let width = rows.iter().map(Vec::len).max().unwrap_or(0);
         if rows.is_empty() || width == 0 {
@@ -199,26 +239,25 @@ pub fn html_tables_to_markdown(html: &str) -> Cow<'_, str> {
     })
 }
 
-re!(RE_QUOTE_KEEP, r#"(?is)<aside\b[^>]*class="[^"]*quote[^"]*"[^>]*>(.*?)</aside>"#);
-re!(RE_QUOTE_CONTROLS, r#"(?is)<div\b[^>]*class="[^"]*quote-controls[^"]*"[^>]*>\s*</div>"#);
-re!(RE_AVATAR, r#"(?i)<img\b[^>]*class="[^"]*avatar[^"]*"[^>]*>"#);
-re!(RE_QUOTE_TITLE, r#"(?is)<div\b[^>]*class="[^"]*\btitle\b[^"]*"[^>]*>(.*?)</div>"#);
-re!(RE_QUOTE_DROP, r#"(?is)<aside\b[^>]*class="[^"]*quote[^"]*".*?</aside>"#);
-re!(RE_ASIDE, r"(?is)<aside\b.*?</aside>");
-re!(RE_NOISE, r"(?i)<(script|style|svg|noscript)\b");
-re!(RE_LIGHTBOX, r#"(?is)<div\b[^>]*class="[^"]*lightbox-wrapper[^"]*".*?(<img\b[^>]*>).*?</a>"#);
+re!(RE_QUOTE_KEEP, r#"(?is)<aside(?-u:\b)[^>]*class="[^"]*quote[^"]*"[^>]*>(.*?)</aside>"#);
+re!(RE_QUOTE_CONTROLS, r#"(?is)<div(?-u:\b)[^>]*class="[^"]*quote-controls[^"]*"[^>]*>\s*</div>"#);
+re!(RE_AVATAR, r#"(?i)<img(?-u:\b)[^>]*class="[^"]*avatar[^"]*"[^>]*>"#);
+re!(RE_QUOTE_TITLE, r#"(?is)<div(?-u:\b)[^>]*class="[^"]*(?-u:\b)title(?-u:\b)[^"]*"[^>]*>(.*?)</div>"#);
+re!(RE_QUOTE_DROP, r#"(?is)<aside(?-u:\b)[^>]*class="[^"]*quote[^"]*".*?</aside>"#);
+re!(RE_ASIDE, r"(?is)<aside(?-u:\b).*?</aside>");
+re!(RE_LIGHTBOX, r#"(?is)<div(?-u:\b)[^>]*class="[^"]*lightbox-wrapper[^"]*".*?(<img(?-u:\b)[^>]*>).*?</a>"#);
 re!(RE_ALT, r#"(?i)\balt="([^"]*)""#);
-re!(RE_CHROME_DIV, r#"(?is)<div\b[^>]*class="[^"]*(?:lightbox-wrapper|meta|onebox-body)[^"]*".*?</div>"#);
-re!(RE_PRE_CODE, r"(?is)<pre\b[^>]*>\s*<code\b([^>]*)>(.*?)</code>\s*</pre>");
+re!(RE_CHROME_DIV, r#"(?is)<div(?-u:\b)[^>]*class="[^"]*(?:lightbox-wrapper|meta|onebox-body)[^"]*".*?</div>"#);
+re!(RE_PRE_CODE, r"(?is)<pre(?-u:\b)[^>]*>\s*<code(?-u:\b)([^>]*)>(.*?)</code>\s*</pre>");
 re!(RE_LANG, r"(?i)lang-([A-Za-z0-9_+-]+)");
-re!(RE_PRE, r"(?is)<pre\b[^>]*>(.*?)</pre>");
+re!(RE_PRE, r"(?is)<pre(?-u:\b)[^>]*>(.*?)</pre>");
 re!(RE_BLOCK_END, r"(?i)</(?:p|div|section|blockquote|h[1-6])>");
-re!(RE_H_OPEN, r"(?i)<h([1-6])\b[^>]*>");
-re!(RE_LI_OPEN, r"(?i)<li\b[^>]*>");
+re!(RE_H_OPEN, r"(?i)<h([1-6])(?-u:\b)[^>]*>");
+re!(RE_LI_OPEN, r"(?i)<li(?-u:\b)[^>]*>");
 re!(RE_LI_CLOSE, r"(?i)</li>");
-re!(RE_EMOJI, r#"(?i)<img\b[^>]*class="[^"]*emoji[^"]*"[^>]*alt="([^"]*)"[^>]*>"#);
-re!(RE_IMG_ALT, r#"(?i)<img\b[^>]*alt="([^"]*)"[^>]*>"#);
-re!(RE_IMG, r"(?i)<img\b[^>]*>");
+re!(RE_EMOJI, r#"(?i)<img(?-u:\b)[^>]*class="[^"]*emoji[^"]*"[^>]*alt="([^"]*)"[^>]*>"#);
+re!(RE_IMG_ALT, r#"(?i)<img(?-u:\b)[^>]*alt="([^"]*)"[^>]*>"#);
+re!(RE_IMG, r"(?i)<img(?-u:\b)[^>]*>");
 re!(RE_NL3, r"\n{3,}");
 re!(RE_PARKED, "\u{0}([0-9]+)\u{0}");
 
@@ -247,7 +286,7 @@ pub fn html_to_markdown(html: &str, keep_quotes: bool) -> String {
         RE_QUOTE_DROP.replace_all(html, "\n[quoted earlier reply]\n")
     };
     let s = RE_ASIDE.replace_all(&s, "").into_owned();
-    let s = replace_paired(&s, &RE_NOISE, |_, _| String::new()).into_owned();
+    let s = replace_paired(&s, NOISE, |_| String::new()).into_owned();
     // An uploaded screenshot keeps the caption its poster gave it.
     let s = RE_LIGHTBOX.replace_all(&s, |c: &Captures| match RE_ALT.captures(&c[1]) {
         Some(a) if !a[1].is_empty() => format!("\n[image: {}]\n", &a[1]),
@@ -279,8 +318,8 @@ pub fn html_to_markdown(html: &str, keep_quotes: bool) -> String {
     let s = RE_H_OPEN.replace_all(&s, |c: &Captures| format!("\n\n{} ", "#".repeat(c[1].parse().unwrap_or(1))));
     let s = RE_LI_OPEN.replace_all(&s, "\n- ");
     let s = RE_LI_CLOSE.replace_all(&s, "");
-    let s = replace_paired(&s, &RE_STRONG_B, |_, body| format!("**{}**", strip_tags(body).trim()));
-    let s = replace_paired(&s, &RE_EM_I, |_, body| format!("*{}*", strip_tags(body).trim()));
+    let s = replace_paired(&s, BOLD, |body| format!("**{}**", strip_tags(body).trim()));
+    let s = replace_paired(&s, ITALIC, |body| format!("*{}*", strip_tags(body).trim()));
     let s = RE_EMOJI.replace_all(&s, "$1");
     let s = RE_IMG_ALT.replace_all(&s, |c: &Captures| if c[1].is_empty() { "[image]".to_string() } else { format!("[image: {}]", &c[1]) });
     let s = RE_IMG.replace_all(&s, "[image]");
@@ -408,6 +447,18 @@ mod tests {
         let day = secs.div_euclid(86_400);
         let rem = secs.rem_euclid(86_400);
         format!("{}T{:02}:{:02}:{:02}Z", crate::time::ymd(day * DAY_MS), rem / 3600, rem / 60 % 60, rem % 60)
+    }
+
+    #[test]
+    fn tags_and_pairs_at_the_edges() {
+        assert_eq!(strip_tags("a <> b <i>c</i> 1 < 2"), "a <> b c 1 < 2");
+        assert_eq!(strip_tags("<p>é</p>"), "é");
+        let bold = |s| replace_paired(s, BOLD, |b| format!("*{b}*")).into_owned();
+        assert_eq!(bold("<B class=x>one</b> <strong>two</STRONG> <body>x</body>"), "*one* *two* <body>x</body>");
+        // An element that is never closed is left alone, and does not hide a later one.
+        assert_eq!(bold("<b>one <strong>two</strong> <b"), "<b>one *two* <b");
+        assert_eq!(bold("<bé>x</b>"), "<bé>x</b>");
+        assert_eq!(paired_bodies("<th>a</th><td x>b</td><td>", &["th", "td"]), ["a", "b"]);
     }
 
     #[test]

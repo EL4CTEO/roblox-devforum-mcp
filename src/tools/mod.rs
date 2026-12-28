@@ -111,7 +111,7 @@ pub fn definitions() -> Vec<Value> {
             "Full-text search across the Roblox Developer Forum. Use this first when a Roblox bug, error message, or engine behaviour needs community context: paste the literal error string (e.g. \"502: API Services rejected request\") or a symptom description. Results are re-ranked to favour solved and recent threads. Follow up with get_thread on the topic_id you want to read.",
             json!({
                 "query": query_schema(),
-                "category": { "type": "string", "minLength": 2, "description": format!("Restrict to one category slug, e.g. scripting-support, engine-bugs, release-notes. Known slugs: {slugs}. Any slug list_categories reports also works.") },
+                "category": { "type": "string", "minLength": 2, "description": format!("Restrict to one category slug: {slugs}, or any other list_categories reports.") },
                 "tags": { "type": "array", "items": { "type": "string" }, "maxItems": 5, "description": "Restrict to DevForum tags, e.g. [\"datastore\"]." },
                 "solved_only": { "type": "boolean", "default": false, "description": "Only threads with an accepted answer." },
                 "min_likes": { "type": "integer", "minimum": 0, "maximum": 500, "description": "Minimum likes on a matching post." },
@@ -143,7 +143,7 @@ pub fn definitions() -> Vec<Value> {
                 "topic": topic_schema("Topic id (e.g. 3665478) or DevForum URL. Also accepted as topic_id."),
                 "topic_id": topic_schema("Alias for topic."),
                 "max_posts": int(1, 30, 8, Some("How many posts to include.")),
-                "max_tokens": int(300, 12000, 3500, None),
+                "max_tokens": int(300, 12000, 2500, None),
             }),
             &[],
         ),
@@ -165,7 +165,7 @@ pub fn definitions() -> Vec<Value> {
             "List recent or top DevForum topics",
             "Browse a category or tag without a search query. Use release-notes / announcements to check whether a recent Roblox update explains a regression, or scripting-support to see what is breaking for others right now.",
             json!({
-                "category": { "type": "string", "minLength": 2, "description": format!("Category slug, e.g. release-notes, announcements, engine-bugs. Known slugs: {slugs}. Any slug list_categories reports also works.") },
+                "category": { "type": "string", "minLength": 2, "description": "Category slug, e.g. release-notes, announcements, engine-bugs. Same slugs as search_devforum." },
                 "tag": { "type": "string", "description": "Tag name instead of a category, e.g. datastore." },
                 "listing": { "type": "string", "enum": ["latest", "top"], "default": "latest" },
                 "period": { "type": "string", "enum": ["daily", "weekly", "monthly", "quarterly", "yearly", "all"], "default": "monthly", "description": "Only used when listing is \"top\"." },

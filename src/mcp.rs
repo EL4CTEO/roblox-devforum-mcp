@@ -2,8 +2,11 @@
 //! slow search never blocks a quick lookup, and a cancelled request is aborted mid-flight.
 
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
+use futures_util::future::FutureExt;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
@@ -63,13 +66,16 @@ pub async fn serve(ctx: Arc<Ctx>) -> std::io::Result<()> {
     });
     let tools_list = Arc::new(json!({ "tools": tools::definitions() }));
     let running: Running = Arc::default();
-    let mut lines = BufReader::with_capacity(64 * 1024, tokio::io::stdin()).lines();
-    while let Some(line) = lines.next_line().await? {
-        let line = line.trim();
+    let mut stdin = BufReader::with_capacity(64 * 1024, tokio::io::stdin());
+    let mut bytes = Vec::new();
+    // Read as bytes: a stray invalid character is one bad message, not the end of the session.
+    while stdin.read_until(b'\n', &mut bytes).await? > 0 {
+        let line = String::from_utf8_lossy(&bytes).trim().to_string();
+        bytes.clear();
         if line.is_empty() {
             continue;
         }
-        let message: Value = match serde_json::from_str(line) {
+        let message: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
             Err(_) => {
                 let _ = tx.send(error(&Value::Null, -32700, "Parse error"));
@@ -85,9 +91,12 @@ pub async fn serve(ctx: Arc<Ctx>) -> std::io::Result<()> {
             m => dispatch(&ctx, &tx, &running, &tools_list, m),
         }
     }
-    // Stdin closed: the client is gone. Pending replies have nowhere to go.
+    // Stdin closed: stop what is still running, but let answers that are ready reach the client.
+    for (_, task) in running.lock().unwrap().drain() {
+        task.abort();
+    }
     drop(tx);
-    writer.abort();
+    let _ = tokio::time::timeout(Duration::from_secs(2), writer).await;
     Ok(())
 }
 
@@ -120,9 +129,11 @@ fn dispatch(ctx: &Arc<Ctx>, tx: &mpsc::UnboundedSender<String>, running: &Runnin
             let task_key = key.clone();
             let mut guard = running.lock().unwrap();
             let handle = tokio::spawn(async move {
-                let reply = match tools::call(&ctx, &name, args.as_ref()).await {
-                    Some(r) => response(&id, tool_result(&r)),
-                    None => error(&id, -32602, &format!("Tool {name} not found")),
+                // Without this a tool that panics would leave the client waiting for ever.
+                let reply = match AssertUnwindSafe(tools::call(&ctx, &name, args.as_ref())).catch_unwind().await {
+                    Ok(Some(r)) => response(&id, tool_result(&r)),
+                    Ok(None) => error(&id, -32602, &format!("Tool {name} not found")),
+                    Err(_) => error(&id, -32603, &format!("{name} failed unexpectedly. Try again, or with other arguments.")),
                 };
                 running2.lock().unwrap().remove(&task_key);
                 let _ = tx2.send(reply);

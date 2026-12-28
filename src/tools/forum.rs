@@ -120,25 +120,62 @@ pub fn author_badge(post: &RawPost) -> String {
 /// Smallest slice that still leaves a post worth reading.
 const PER_POST_FLOOR: usize = 120;
 
-fn render_post(ctx: &Ctx, post: &RawPost, topic_id: u64, slug: Option<&str>, budget: usize) -> String {
+/// A post split into the line that identifies it and its Markdown, before any cut.
+struct Rendered {
+    header: String,
+    body: String,
+    url: String,
+}
+
+fn render_post(ctx: &Ctx, post: &RawPost, topic_id: u64, slug: Option<&str>) -> Rendered {
     let author = post.username.as_deref().or(post.name.as_deref()).unwrap_or("unknown");
     let badge = author_badge(post);
     let role = if badge.is_empty() { String::new() } else { format!(" ({badge})") };
     let accepted = if post.accepted_answer == Some(true) { " ✅ ACCEPTED ANSWER" } else { "" };
     let likes = post_likes(post);
     let likes = if likes > 0 { format!(" · {}", plural(likes, "like")) } else { String::new() };
-    let header = format!("--- #{} by {author}{role}{accepted} · {}{likes}", post.post_number, relative_date(post.created_at.as_deref()));
-    let body = html_to_markdown(post.cooked.as_deref().unwrap_or(""), post.post_number == 1);
-    let url = ctx.topic_url(topic_id, slug, Some(post.post_number));
-    format!("{header}\n{}", truncate(&body, budget, &format!("open {url}")))
+    Rendered {
+        header: format!("--- #{} by {author}{role}{accepted} · {}{likes}", post.post_number, relative_date(post.created_at.as_deref())),
+        body: html_to_markdown(post.cooked.as_deref().unwrap_or(""), post.post_number == 1),
+        url: ctx.topic_url(topic_id, slug, Some(post.post_number)),
+    }
 }
 
-/// Render posts inside a token budget: the budget decides how many whole posts fit.
+/// Split `budget` so that what a short post leaves over goes to the longer ones: everyone gets
+/// what they need up to one common level, never less than an equal share.
+fn fair_shares(needs: &[usize], budget: usize) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..needs.len()).collect();
+    order.sort_by_key(|&i| needs[i]);
+    let mut shares = vec![0; needs.len()];
+    let mut left = budget;
+    for (done, &i) in order.iter().enumerate() {
+        shares[i] = needs[i].min(left / (needs.len() - done));
+        left -= shares[i];
+    }
+    shares
+}
+
+/// Render posts inside a token budget: the budget decides how many posts fit, and a long post
+/// is only cut once the short ones have given up the room they do not use.
 pub fn render_within(ctx: &Ctx, posts: &[&RawPost], topic_id: u64, slug: Option<&str>, budget: usize, hint: &str) -> (String, usize) {
     let kept = &posts[..posts.len().min((budget / PER_POST_FLOOR).max(1))];
-    let per_post = (budget / kept.len().max(1)).max(PER_POST_FLOOR);
-    let body: Vec<String> = kept.iter().map(|p| render_post(ctx, p, topic_id, slug, per_post)).collect();
-    (truncate(&body.join("\n\n"), budget, hint), kept.len())
+    let rendered: Vec<Rendered> = kept.iter().map(|p| render_post(ctx, p, topic_id, slug)).collect();
+    let tokens = |s: &str| s.chars().count().div_ceil(4);
+    let headers: usize = rendered.iter().map(|r| tokens(&r.header) + 1).sum();
+    let needs: Vec<usize> = rendered.iter().map(|r| tokens(&r.body)).collect();
+    let mut room = budget.saturating_sub(headers);
+    if needs.iter().sum::<usize>() > room {
+        // Something will be cut, and each cut adds its own "open <url>" line.
+        let share = room / needs.len().max(1);
+        room = room.saturating_sub(rendered.iter().zip(&needs).filter(|(_, n)| **n > share).map(|(r, _)| tokens(&r.url) + 8).sum());
+    }
+    let shares = fair_shares(&needs, room);
+    let blocks: Vec<String> = rendered
+        .iter()
+        .zip(shares)
+        .map(|(r, share)| format!("{}\n{}", r.header, truncate(&r.body, share, &format!("open {}", r.url))))
+        .collect();
+    (truncate(&blocks.join("\n\n"), budget, hint), kept.len())
 }
 
 /// Run every phrasing at once and merge; a phrasing that fails is reported, not fatal.
@@ -429,7 +466,7 @@ pub async fn get_thread(ctx: &Arc<Ctx>, raw: Option<&Value>) -> ToolResult {
     let topic = a.topic("topic");
     let alias = a.topic("topic_id");
     let max_posts = a.int("max_posts", 8, 1, Some(30)) as usize;
-    let max_tokens = a.int("max_tokens", 3500, 300, Some(12000)) as usize;
+    let max_tokens = a.int("max_tokens", 2500, 300, Some(12000)) as usize;
     if let Err(e) = a.finish("get_thread") {
         return fail(e);
     }
@@ -653,6 +690,15 @@ mod tests {
 
     fn post(json: &str) -> RawPost {
         serde_json::from_str(json).unwrap()
+    }
+
+    #[test]
+    fn short_posts_leave_their_room_to_long_ones() {
+        assert_eq!(fair_shares(&[10, 500, 20], 300), [10, 270, 20]);
+        assert_eq!(fair_shares(&[500, 500], 300), [150, 150]);
+        assert_eq!(fair_shares(&[10, 20], 300), [10, 20]);
+        assert_eq!(fair_shares(&[5, 5], 0), [0, 0]);
+        assert!(fair_shares(&[], 300).is_empty());
     }
 
     #[test]

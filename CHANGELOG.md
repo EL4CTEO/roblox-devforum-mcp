@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.5.0
+
+- `get_thread`: short posts give their unused room to long ones, so the opening post keeps its code. The default budget is 2500 tokens instead of 3500.
+- Fixed: an invalid character on stdin ended the server.
+- Fixed: a crash inside one tool left its call without an answer, and later calls for the same page failed too.
+- Fixed: answers still being written were lost when the client closed the connection.
+- Smaller tool list and current dependencies.
+
 ## 1.4.1
 
 - Moved to `@el4cteo/roblox-devforum-mcp` on npm. Update your config to `npx -y @el4cteo/roblox-devforum-mcp`; the unscoped package is deprecated.

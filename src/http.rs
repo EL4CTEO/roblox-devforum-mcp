@@ -5,6 +5,7 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
+use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -301,13 +302,16 @@ impl Http {
                 let url = url.to_string();
                 let task_key = key.clone();
                 let handle = tokio::spawn(async move {
-                    let out = async {
+                    // Caught, so a panic cannot leave a dead request answering for this key.
+                    let out = AssertUnwindSafe(async {
                         let body = this.request(&url, headers).await?;
                         let value: AnyArc = Arc::new(parse(&body)?);
                         this.inner.cache.lock().unwrap().set(task_key.clone(), value.clone(), ttl);
                         Ok(value)
-                    }
-                    .await;
+                    })
+                    .catch_unwind()
+                    .await
+                    .unwrap_or_else(|_| Err(Error::Msg(format!("could not read the answer from {url}"))));
                     this.inner.inflight.lock().unwrap().remove(&task_key);
                     out
                 });

@@ -7,6 +7,9 @@ use roblox_devforum_mcp::{Ctx, mcp};
 
 fn main() {
     // One crypto provider for every TLS connection; ring keeps the build free of C toolchains.
+    // rustls deprecates it for lacking post-quantum key exchange, which reading public pages
+    // does not need.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let runtime = match tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("devforum-mcp").enable_all().build() {
